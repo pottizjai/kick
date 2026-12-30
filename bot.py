@@ -2,7 +2,6 @@
 Log in once at https://YOUR-APP.onrender.com/login?key=YOUR_ADMIN_KEY
 """
 import base64, faulthandler, hashlib, json, os, random, secrets, threading, time
-from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import requests
@@ -18,6 +17,7 @@ BOT_NAME = os.getenv("BOT_NAME", "pottizjai")
 
 API = "https://api.kick.com/public/v1"
 TOKEN_URL = "https://id.kick.com/oauth/token"
+# RENDER_EXTERNAL_URL is set by Render automatically
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:8000").rstrip("/")
 REDIRECT_URI = f"{BASE_URL}/callback"
 ADMIN_KEY = os.getenv("ADMIN_KEY", "")
@@ -37,8 +37,6 @@ COOLDOWN = 5  # seconds before the same command can fire again
 
 # fun commands (points are pretend and have no money value)
 GAMES = ("!points", "!gamble", "!slots", "!dice", "!flip", "!8ball", "!love", "!rps")
-# feature commands (handled with per-viewer cooldowns in reply_for)
-EXTRA = ("!uptime", "!followage", "!watchtime", "!give")
 START_POINTS = 100
 
 
@@ -129,6 +127,7 @@ def start():
 
 # ---------- chat ----------
 def send(text):
+    # if still running after 20s, print where every thread is stuck
     faulthandler.dump_traceback_later(20)
     try:
         print("Sending:", text, flush=True)
@@ -141,7 +140,7 @@ def send(text):
     except Exception as e:
         print("Send failed:", repr(e), flush=True)
     finally:
-        faulthandler.cancel_dump_traceback_timer()
+        faulthandler.cancel_dump_traceback_later()
 
 
 last_used = {}
@@ -200,158 +199,6 @@ def play(cmd, args, sender):
         return f"{name}: {shown}{amount}. Balance: {total}"
 
 
-# ---------- activity tracking (feeds !followage / !watchtime) ----------
-_recent_activity = {}  # uid -> last in-memory track timestamp (debounce)
-
-
-def track(user_id, username):
-    """Record first-seen + watchtime activity. Best-effort: Kick doesn't
-    expose real follow dates or watchtime, so these are chat-activity proxies."""
-    now = time.time()
-    uid = str(user_id)
-    last_local = _recent_activity.get(uid, 0)
-    _recent_activity[uid] = now
-    # periodic cleanup so this dict can't grow forever
-    if len(_recent_activity) > 10000:
-        cutoff = now - 300
-        for k in [k for k, v in _recent_activity.items() if v < cutoff]:
-            _recent_activity.pop(k, None)
-    if now - last_local < 30:
-        return  # debounce; don't hit Redis on every single chat line
-
-    now_int = int(now)
-    uname = username.lower()
-    redis("HSETNX", "kick_first_seen", uid, now_int)
-    redis("HSETNX", "kick_userids", uname, uid)
-    last_active = redis("HGET", "kick_last_active", uid)
-    last_credit = redis("HGET", "kick_watch_credit", uid)
-    redis("HSET", "kick_last_active", uid, now_int)
-    if last_active and now_int - int(last_active) < 300:
-        if not last_credit or now_int - int(last_credit) >= 60:
-            redis("HINCRBY", "kick_watch_minutes", uid, 1)
-            redis("HSET", "kick_watch_credit", uid, now_int)
-
-
-def fmt_duration(seconds):
-    days, rem = divmod(int(seconds), 86400)
-    hours, rem = divmod(rem, 3600)
-    mins = rem // 60
-    parts = []
-    if days:
-        parts.append(f"{days}d")
-    if hours:
-        parts.append(f"{hours}h")
-    parts.append(f"{mins}m")
-    return " ".join(parts)
-
-
-# ---------- channel info (for !uptime) ----------
-_channel_cache = {"ts": 0.0, "data": None}
-
-
-def get_channel_info():
-    if _channel_cache["data"] is not None and time.time() - _channel_cache["ts"] < 15:
-        return _channel_cache["data"]
-    try:
-        data = check(http.get(f"{API}/channels", params={"slug": CHANNEL},
-                              headers=bearer(bot_token()), timeout=15))["data"]
-        info = data[0] if data else None
-        _channel_cache.update(ts=time.time(), data=info)
-        return info
-    except Exception as e:
-        print("channel info failed:", repr(e), flush=True)
-        return None
-
-
-# ---------- feature commands ----------
-def cmd_uptime(sender, args):
-    name = sender["username"]
-    info = get_channel_info()
-    if not info:
-        return f"{name}, couldn't fetch channel info right now"
-    stream = info.get("stream") or {}
-    if not stream.get("is_live"):
-        return f"{CHANNEL} is offline right now"
-    start_time = stream.get("start_time")
-    if not start_time:
-        return f"{CHANNEL} is live, but the start time was unreadable"
-    try:
-        dt = datetime.fromisoformat(start_time.replace("Z", "+00:00"))
-        elapsed = int((datetime.now(timezone.utc) - dt).total_seconds())
-        return f"{CHANNEL} has been live for {fmt_duration(elapsed)}"
-    except Exception as e:
-        print("uptime parse failed:", repr(e), flush=True)
-        return f"{CHANNEL} is live (start time parse failed)"
-
-
-def cmd_followage(sender, args):
-    name = sender["username"]
-    if args:
-        target_name = args[0].lstrip("@")
-        target_id = redis("HGET", "kick_userids", target_name.lower())
-        if not target_id:
-            return f"{name}, I don't know @{target_name} yet (they need to chat here first)"
-    else:
-        target_name = name
-        target_id = sender["user_id"]
-    ts = redis("HGET", "kick_first_seen", str(target_id))
-    if not ts:
-        return f"{name}, no history for @{target_name} yet"
-    elapsed = int(time.time()) - int(ts)
-    return (f"@{target_name} has been around ~{fmt_duration(elapsed)} "
-            f"(first seen in chat — Kick doesn't expose exact follow dates)")
-
-
-def cmd_watchtime(sender, args):
-    name = sender["username"]
-    if args:
-        target_name = args[0].lstrip("@")
-        target_id = redis("HGET", "kick_userids", target_name.lower())
-        if not target_id:
-            return f"{name}, I don't know @{target_name} yet"
-    else:
-        target_name = name
-        target_id = sender["user_id"]
-    mins = int(redis("HGET", "kick_watch_minutes", str(target_id)) or 0)
-    hours, rem = divmod(mins, 60)
-    pretty = f"{hours}h {rem}m" if hours else f"{rem}m"
-    return (f"@{target_name} has ~{pretty} of tracked chat activity "
-            f"(activity-based estimate — Kick has no watchtime API)")
-
-
-def cmd_give(sender, args):
-    name = sender["username"]
-    if len(args) < 2:
-        return f"{name}, use !give @user <amount>"
-    target_name = args[0].lstrip("@")
-    try:
-        amount = int(args[1])
-    except ValueError:
-        return f"{name}, amount must be a number"
-    if amount <= 0:
-        return f"{name}, amount must be positive"
-    target_id = redis("HGET", "kick_userids", target_name.lower())
-    if not target_id:
-        return f"{name}, I don't know @{target_name} (they need to chat here first)"
-    if str(target_id) == str(sender["user_id"]):
-        return f"{name}, you can't give points to yourself"
-    with points_lock:
-        sender_pts = get_points(sender["user_id"])
-        if amount >= sender_pts:
-            return f"{name}, you need to keep at least 1 point (balance: {sender_pts})"
-        redis("HINCRBY", "kick_points", sender["user_id"], -amount)
-        redis("HINCRBY", "kick_points", target_id, amount)
-        return f"{name} gave {amount} points to @{target_name} (you have {sender_pts - amount} left)"
-
-
-EXTRA_HANDLERS = {
-    "!uptime": cmd_uptime,
-    "!followage": cmd_followage,
-    "!watchtime": cmd_watchtime,
-    "!give": cmd_give,
-}
-
-
 def reply_for(msg):
     """Return the text to send for a chat message, or None."""
     sender = msg["sender"]
@@ -359,10 +206,6 @@ def reply_for(msg):
         return None
     if msg["broadcaster"]["user_id"] != broadcaster_id:
         return None
-    try:
-        track(sender["user_id"], sender["username"])
-    except Exception as e:
-        print("track failed:", repr(e), flush=True)
     words = msg.get("content", "").strip().lower().split()
     if not words:
         return None
@@ -377,19 +220,8 @@ def reply_for(msg):
         except Exception as e:
             print("Game failed:", repr(e), flush=True)
             return None
-    if cmd in EXTRA_HANDLERS:
-        key = (cmd, sender["user_id"])
-        cd = 10 if cmd == "!uptime" else COOLDOWN
-        if now - last_used.get(key, 0) < cd:
-            return None
-        last_used[key] = now
-        try:
-            return EXTRA_HANDLERS[cmd](sender, words[1:])
-        except Exception as e:
-            print(f"{cmd} failed:", repr(e), flush=True)
-            return None
     if cmd == "!commands":
-        text = "Commands: " + " ".join([*COMMANDS, *GAMES, *EXTRA, "!commands"])
+        text = "Commands: " + " ".join([*COMMANDS, *GAMES])
     elif cmd in COMMANDS:
         text = COMMANDS[cmd].format(user=sender["username"])
     else:
@@ -401,6 +233,8 @@ def reply_for(msg):
 
 
 app = Flask(__name__)
+
+
 pending = {}  # login state -> PKCE verifier
 
 
