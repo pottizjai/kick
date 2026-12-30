@@ -1,316 +1,517 @@
-"""pottizjai - Kick chat bot, hosted on Render.
-Log in once at https://YOUR-APP.onrender.com/login?key=YOUR_ADMIN_KEY
 """
-import base64, faulthandler, hashlib, json, os, random, secrets, threading, time
+Kick chat bot — hosted on Render.
+
+Uses Kick's official public API (api.kick.com/public/v1) with the OAuth token
+obtained via /login. Commands:
+  - !uptime      -> real data from GET /public/v1/channels (stream.is_live/start_time)
+  - !followage   -> APPROXIMATION: first time the bot saw the user chat
+  - !watchtime   -> APPROXIMATION: minutes of chat activity tracked locally
+  - !give        -> local points transfer (Redis)
+  - !commands    -> auto-generated command list
+"""
+import os
+import time
+import hmac
+import json
+import hashlib
+import base64
+import random
+import secrets
+import threading
+import faulthandler
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import requests
-from cryptography.exceptions import InvalidSignature
+from flask import Flask, request, redirect
+
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
-from flask import Flask, abort, redirect, request
 
-CLIENT_ID = os.getenv("KICK_CLIENT_ID", "")
-CLIENT_SECRET = os.getenv("KICK_CLIENT_SECRET", "")
-CHANNEL = os.getenv("KICK_CHANNEL", "whatisjaii")
-BOT_NAME = os.getenv("BOT_NAME", "pottizjai")
+faulthandler.enable()
 
-API = "https://api.kick.com/public/v1"
-TOKEN_URL = "https://id.kick.com/oauth/token"
-# RENDER_EXTERNAL_URL is set by Render automatically
-BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:8000").rstrip("/")
-REDIRECT_URI = f"{BASE_URL}/callback"
-ADMIN_KEY = os.getenv("ADMIN_KEY", "")
-REDIS_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").rstrip("/")
-REDIS_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
+# ---------- Config ----------
+CLIENT_ID = os.environ.get("KICK_CLIENT_ID", "")
+CLIENT_SECRET = os.environ.get("KICK_CLIENT_SECRET", "")
+CHANNEL = os.environ.get("KICK_CHANNEL", "whatisjaii")
+BOT_NAME = os.environ.get("BOT_NAME", "pottizjai")
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "")
+REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "")
+KICK_PUBLIC_KEY_PEM = os.environ.get("KICK_PUBLIC_KEY", "")
 
-http = requests.Session()
-http.headers["User-Agent"] = f"{BOT_NAME}-bot/1.0"
-
-# ---------- EDIT YOUR COMMANDS HERE ----------
-COMMANDS = {
-    "!hello": "Hey {user}! Welcome to the stream",
-    "!discord": "Join the Discord: https://discord.gg/YOUR-LINK",
-    "!socials": "Follow whatisjaii: YOUR-LINKS-HERE",
-    "!lurk": "{user} is now lurking. Enjoy!",
-}
-COOLDOWN = 5  # seconds before the same command can fire again
-
-# fun commands (points are pretend and have no money value)
-GAMES = ("!points", "!gamble", "!slots", "!dice", "!flip", "!8ball", "!love", "!rps")
 START_POINTS = 100
+COOLDOWN = 5
 
+# ---------- Static commands ----------
+COMMANDS = {
+    "!discord": "Join the Discord: https://discord.gg/jai",
+    "!socials": "Instagram : https://instagram.com/whatisjai",
+    "!lurk": "Enjoy your lurk! 👀",
+}
 
-def check(r):
+GAMES = (
+    "!points", "!gamble", "!slots",
+    "!dice", "!flip", "!8ball", "!love", "!rps",
+)
+
+# ---------- Redis helpers ----------
+def redis(command, *args):
+    r = requests.post(
+        REDIS_URL,
+        headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
+        json=[command, *args],
+        timeout=10,
+    )
+    r.raise_for_status()
+    return r.json().get("result")
+
+def get_points(user):
+    key = user.lower()
+    val = redis("HGET", "kick_points", key)
+    if val is None:
+        redis("HSET", "kick_points", key, START_POINTS)
+        return START_POINTS
+    return int(val)
+
+def set_points(user, points):
+    key = user.lower()
+    if points <= 0:
+        points = START_POINTS
+    redis("HSET", "kick_points", key, points)
+    return points
+
+def cooldown_ok(user, cmd, seconds=COOLDOWN):
+    key = f"cooldown:{user.lower()}:{cmd}"
+    if redis("GET", key):
+        return False
+    redis("SET", key, "1", "EX", seconds)
+    return True
+
+# ---------- Activity tracking (feeds !followage / !watchtime) ----------
+def track_activity(user):
+    """Called for every chat message. Best-effort proxy for followage/watchtime."""
+    key = user.lower()
+    now = int(time.time())
+    # First time we ever saw this user -> "followage" proxy
+    redis("HSETNX", "kick_first_seen", key, now)
+    # Watchtime proxy: credit 1 minute if user chatted <5 min ago
+    # and hasn't been credited in the last 60 seconds.
+    last_active = redis("HGET", "kick_last_active", key)
+    last_credit = redis("HGET", "kick_last_watch_credit", key)
+    redis("HSET", "kick_last_active", key, now)
+    if last_active and now - int(last_active) < 300:
+        if not last_credit or now - int(last_credit) >= 60:
+            redis("HINCRBY", "kick_watch_minutes", key, 1)
+            redis("HSET", "kick_last_watch_credit", key, now)
+
+def format_duration(seconds):
+    days, rem = divmod(int(seconds), 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    parts.append(f"{minutes}m")
+    return " ".join(parts)
+
+# ---------- Kick channel info (for !uptime) ----------
+_channel_cache = {"ts": 0.0, "data": None}
+
+def get_channel_info():
+    """GET /public/v1/channels?slug=...  (cached ~15s)."""
+    if _channel_cache["data"] and time.time() - _channel_cache["ts"] < 15:
+        return _channel_cache["data"]
+    token = access_token()
+    if not token:
+        return None
+    r = requests.get(
+        "https://api.kick.com/public/v1/channels",
+        params={"slug": CHANNEL},
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=10,
+    )
     if not r.ok:
-        raise RuntimeError(f"Kick API {r.status_code} for {r.url}: {r.text[:300]}")
-    return r.json()
+        print("channel info failed:", r.status_code, r.text)
+        return None
+    data = (r.json().get("data") or [])
+    info = data[0] if data else None
+    _channel_cache.update(ts=time.time(), data=info)
+    return info
 
+# ---------- Token handling ----------
+_token_lock = threading.Lock()
+_access_token = None
 
-# ---------- token storage (Upstash, survives restarts) ----------
-def redis(*command):
-    r = http.post(REDIS_URL, json=list(command), timeout=10,
-                  headers={"Authorization": f"Bearer {REDIS_TOKEN}"})
-    return check(r).get("result")
-
-
-def load_token():
+def get_tokens():
     raw = redis("GET", "kick_token")
     return json.loads(raw) if raw else None
 
-
-def save_token(data):
-    data["expires_at"] = time.time() + int(data["expires_in"]) - 60
+def save_tokens(data):
     redis("SET", "kick_token", json.dumps(data))
 
-
-token_lock = threading.Lock()
-
-
-def bot_token():
-    with token_lock:
-        t = load_token()
-        if not t:
-            raise RuntimeError("Bot is not logged in yet: open /login")
-        if time.time() >= t["expires_at"]:
-            t = check(http.post(TOKEN_URL, data={
-                "grant_type": "refresh_token", "client_id": CLIENT_ID,
+def refresh_access_token():
+    global _access_token
+    with _token_lock:
+        tokens = get_tokens()
+        if not tokens:
+            return None
+        r = requests.post(
+            "https://id.kick.com/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": tokens["refresh_token"],
+                "client_id": CLIENT_ID,
                 "client_secret": CLIENT_SECRET,
-                "refresh_token": t["refresh_token"]}, timeout=15))
-            save_token(t)
-        return t["access_token"]
+            },
+            timeout=10,
+        )
+        if r.ok:
+            data = r.json()
+            data["expires_at"] = time.time() + data.get("expires_in", 3600)
+            save_tokens(data)
+            _access_token = data["access_token"]
+            return _access_token
+        return None
 
+def access_token():
+    global _access_token
+    if _access_token:
+        return _access_token
+    tokens = get_tokens()
+    if not tokens:
+        return None
+    if tokens.get("expires_at", 0) < time.time() + 60:
+        return refresh_access_token()
+    _access_token = tokens["access_token"]
+    return _access_token
 
-def bearer(token):
-    return {"Authorization": f"Bearer {token}"}
+# ---------- Game logic ----------
+def parse_bet(parts, user):
+    if len(parts) < 2:
+        return None
+    try:
+        bet = int(parts[1])
+    except ValueError:
+        return None
+    return bet if bet > 0 else None
 
+def handle_game(user, cmd, parts):
+    if not cooldown_ok(user, cmd):
+        return None
 
-# ---------- setup ----------
-broadcaster_id = None
-bot_user_id = None
-public_key = None
-setup_lock = threading.Lock()
+    if cmd == "!points":
+        return f"@{user} you have {get_points(user)} points."
 
+    if cmd == "!gamble":
+        bet = parse_bet(parts, user)
+        if bet is None:
+            return f"@{user} usage: !gamble <amount>"
+        pts = get_points(user)
+        if bet > pts:
+            return f"@{user} you only have {pts} points."
+        if random.random() < 0.45:
+            pts = set_points(user, pts + bet)
+            return f"@{user} won {bet}! You now have {pts} points."
+        pts = set_points(user, pts - bet)
+        return f"@{user} lost {bet}. You now have {pts} points."
+
+    if cmd == "!slots":
+        bet = parse_bet(parts, user)
+        if bet is None:
+            return f"@{user} usage: !slots <amount>"
+        pts = get_points(user)
+        if bet > pts:
+            return f"@{user} you only have {pts} points."
+        reels = ["🍒", "🍋", "🍊", "🍇", "💎", "7️⃣"]
+        line = [random.choice(reels) for _ in range(3)]
+        shown = " ".join(line)
+        if line[0] == line[1] == line[2]:
+            pts = set_points(user, pts + bet * 5)
+            return f"@{user} 🎰 {shown} — JACKPOT! +{bet*5}. Balance: {pts}"
+        pts = set_points(user, pts - bet)
+        return f"@{user} 🎰 {shown} — no win. Balance: {pts}"
+
+    if cmd == "!dice":
+        return f"@{user} 🎲 rolled {random.randint(1, 6)}"
+
+    if cmd == "!flip":
+        return f"@{user} 🪙 {random.choice(['Heads', 'Tails'])}"
+
+    if cmd == "!8ball":
+        answers = [
+            "Yes.", "No.", "Maybe...", "Ask again later.",
+            "Definitely!", "Absolutely not.", "Outlook good.",
+        ]
+        return f"@{user} 🎱 {random.choice(answers)}"
+
+    if cmd == "!love":
+        return f"@{user} 💕 love score: {random.randint(0, 100)}%"
+
+    if cmd == "!rps":
+        choices = ["rock", "paper", "scissors"]
+        if len(parts) < 2 or parts[1] not in choices:
+            return f"@{user} usage: !rps rock|paper|scissors"
+        player = parts[1]
+        bot = random.choice(choices)
+        if player == bot:
+            return f"@{user} both chose {bot} — tie!"
+        wins = {("rock", "scissors"), ("paper", "rock"), ("scissors", "paper")}
+        if (player, bot) in wins:
+            return f"@{user} {player} beats {bot} — you win!"
+        return f"@{user} {bot} beats {player} — you lose!"
+
+    return None
+
+# ---------- New info/economy commands ----------
+def handle_uptime(user):
+    if not cooldown_ok(user, "!uptime", 10):
+        return None
+    info = get_channel_info()
+    if not info:
+        return f"@{user} couldn't fetch channel info right now."
+    stream = info.get("stream") or {}
+    if not stream.get("is_live"):
+        return f"@{user} {CHANNEL} is currently offline."
+    start = stream.get("start_time")
+    try:
+        dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        elapsed = (datetime.now(timezone.utc) - dt).total_seconds()
+        return f"@{user} {CHANNEL} has been live for {format_duration(elapsed)}."
+    except Exception:
+        return f"@{user} {CHANNEL} is live, but the start time was unreadable."
+
+def handle_followage(user, parts):
+    if not cooldown_ok(user, "!followage", 10):
+        return None
+    target = parts[1].lstrip("@").lower() if len(parts) > 1 else user.lower()
+    ts = redis("HGET", "kick_first_seen", target)
+    if not ts:
+        return f"@{user} I haven't seen @{target} in chat yet — no history to report."
+    elapsed = time.time() - int(ts)
+    return (
+        f"@{user} @{target} has been around for about {format_duration(elapsed)} "
+        f"(first seen in chat — Kick doesn't expose exact follow dates)."
+    )
+
+def handle_watchtime(user, parts):
+    if not cooldown_ok(user, "!watchtime", 10):
+        return None
+    target = parts[1].lstrip("@").lower() if len(parts) > 1 else user.lower()
+    mins = int(redis("HGET", "kick_watch_minutes", target) or 0)
+    hours, rem = divmod(mins, 60)
+    pretty = f"{hours}h {rem}m" if hours else f"{rem}m"
+    return (
+        f"@{user} @{target} has roughly {pretty} of tracked chat activity "
+        f"(activity-based estimate — Kick has no watchtime API)."
+    )
+
+def handle_give(user, parts):
+    if len(parts) < 3:
+        return f"@{user} usage: !give <user> <amount>"
+    target = parts[1].lstrip("@")
+    try:
+        amount = int(parts[2])
+    except ValueError:
+        return f"@{user} amount must be a number."
+    if amount <= 0:
+        return f"@{user} amount must be positive."
+    if target.lower() == user.lower():
+        return f"@{user} you can't give points to yourself."
+    if not cooldown_ok(user, "!give", 15):
+        return None
+    sender_pts = get_points(user)
+    if amount > sender_pts:
+        return f"@{user} you only have {sender_pts} points."
+    set_points(user, sender_pts - amount)
+    target_pts = get_points(target) + amount
+    set_points(target, target_pts)
+    return f"@{user} gave {amount} points to @{target}. You now have {sender_pts - amount}."
+
+def list_commands():
+    names = (
+        sorted(COMMANDS.keys())
+        + sorted(GAMES)
+        + ["!commands", "!help", "!uptime", "!followage", "!watchtime", "!give"]
+    )
+    return "Commands: " + " ".join(names)
+
+# ---------- Message dispatch ----------
+def reply_for(user, content):
+    if not user or user == BOT_NAME:
+        return None
+    text = (content or "").strip()
+    lower = text.lower()
+    if not lower:
+        return None
+
+    track_activity(user)
+
+    if lower in COMMANDS:
+        return COMMANDS[lower]
+    if lower in ("!commands", "!help"):
+        return list_commands()
+
+    parts = lower.split()
+    cmd = parts[0]
+
+    if cmd in GAMES:
+        return handle_game(user, cmd, parts)
+    if cmd == "!uptime":
+        return handle_uptime(user)
+    if cmd == "!followage":
+        return handle_followage(user, parts)
+    if cmd == "!watchtime":
+        return handle_watchtime(user, parts)
+    if cmd == "!give":
+        return handle_give(user, parts)
+    return None
+
+# ---------- Kick API ----------
+def send_chat(message):
+    token = access_token()
+    broadcaster_id = redis("GET", "broadcaster_id")
+    if not token or not broadcaster_id:
+        return
+    requests.post(
+        "https://api.kick.com/public/v1/chat",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "content": message[:500],
+            "type": "bot",
+            "broadcaster_user_id": int(broadcaster_id),
+        },
+        timeout=10,
+    )
+
+def verify_signature(body: bytes, signature_b64: str) -> bool:
+    if not KICK_PUBLIC_KEY_PEM or not signature_b64:
+        return False
+    try:
+        pub = serialization.load_pem_public_key(KICK_PUBLIC_KEY_PEM.encode())
+        sig = base64.b64decode(signature_b64)
+        pub.verify(sig, body, padding.PKCS1v15(), hashes.SHA256())
+        return True
+    except Exception:
+        return False
 
 def setup():
-    """Find the channel, fetch Kick's signing key, subscribe to its chat."""
-    global broadcaster_id, public_key
-    pem = check(http.get(f"{API}/public-key", timeout=15))["data"]["public_key"]
-    public_key = serialization.load_pem_public_key(pem.encode())
-    app_token = check(http.post(TOKEN_URL, data={
-        "grant_type": "client_credentials", "client_id": CLIENT_ID,
-        "client_secret": CLIENT_SECRET}, timeout=15))["access_token"]
-    channel = check(http.get(f"{API}/channels", params={"slug": CHANNEL},
-                             headers=bearer(app_token), timeout=15))["data"]
-    if not channel:
-        raise RuntimeError(f"Channel '{CHANNEL}' not found")
-    broadcaster_id = channel[0]["broadcaster_user_id"]
-    out = check(http.post(f"{API}/events/subscriptions", headers=bearer(app_token), json={
-        "broadcaster_user_id": broadcaster_id, "method": "webhook",
-        "events": [{"name": "chat.message.sent", "version": 1}]}, timeout=15))
-    print("Subscribed to", CHANNEL, out.get("data"), flush=True)
+    token = access_token()
+    if not token:
+        print("setup: no access token")
+        return
+    r = requests.get(
+        "https://api.kick.com/public/v1/channels",
+        params={"slug": CHANNEL},
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=10,
+    )
+    if not r.ok:
+        print("setup: channel lookup failed:", r.text)
+        return
+    data = r.json().get("data") or []
+    if not data:
+        print("setup: channel not found")
+        return
+    broadcaster_id = data[0]["broadcaster_user_id"]
+    redis("SET", "broadcaster_id", broadcaster_id)
+    r = requests.post(
+        "https://api.kick.com/public/v1/events/subscriptions",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "broadcaster_user_id": broadcaster_id,
+            "events": [{"name": "chat.message.sent", "version": 1}],
+            "method": "webhook",
+            "callback": f"{BASE_URL}/webhook",
+        },
+        timeout=10,
+    )
+    print("setup subscribe:", r.status_code, r.text)
 
-
-def load_bot_user():
-    global bot_user_id
-    me = check(http.get(f"{API}/users", headers=bearer(bot_token()), timeout=15))["data"][0]
-    bot_user_id = me["user_id"]
-    print("Logged in as", me["name"], flush=True)
-
-
-def start():
-    for step in (setup, load_bot_user):
-        try:
-            step()
-        except Exception as e:
-            print(f"{step.__name__} failed:", e, flush=True)
-
-
-# ---------- chat ----------
-def send(text):
-    # if still running after 20s, print where every thread is stuck
-    faulthandler.dump_traceback_later(20)
-    try:
-        print("Sending:", text, flush=True)
-        token = bot_token()
-        print("Got token, posting to Kick", flush=True)
-        r = http.post(f"{API}/chat", headers=bearer(token), json={
-            "type": "user", "broadcaster_user_id": broadcaster_id,
-            "content": text[:500]}, timeout=15)
-        print("Kick replied:", r.status_code, r.text[:500], flush=True)
-    except Exception as e:
-        print("Send failed:", repr(e), flush=True)
-    finally:
-        faulthandler.cancel_dump_traceback_later()
-
-
-last_used = {}
-seen = {}
-points_lock = threading.Lock()
-
-
-def get_points(uid):
-    redis("HSETNX", "kick_points", uid, START_POINTS)
-    pts = int(redis("HGET", "kick_points", uid))
-    if pts <= 0:  # free refill when broke
-        pts = START_POINTS
-        redis("HSET", "kick_points", uid, pts)
-    return pts
-
-
-def play(cmd, args, sender):
-    name, uid = sender["username"], sender["user_id"]
-    if cmd == "!dice":
-        return f"{name} rolled a {random.randint(1, 6)}"
-    if cmd == "!flip":
-        return f"{name} flipped {random.choice(['heads', 'tails'])}"
-    if cmd == "!8ball":
-        return f"{name}: " + random.choice(["Yes", "No", "Maybe", "Ask again later",
-                                            "Definitely", "Not a chance"])
-    if cmd == "!love":
-        target = " ".join(args) or "chess"
-        return f"{name} + {target} = {random.randint(0, 100)}% love"
-    if cmd == "!rps":
-        if not args or args[0] not in ("rock", "paper", "scissors"):
-            return f"{name}, use !rps rock, paper or scissors"
-        mine = random.choice(["rock", "paper", "scissors"])
-        beats = {"rock": "scissors", "paper": "rock", "scissors": "paper"}
-        result = "Draw" if mine == args[0] else "You win" if beats[args[0]] == mine else "I win"
-        return f"{name}: I picked {mine}. {result}!"
-
-    with points_lock:
-        pts = get_points(uid)
-        if cmd == "!points":
-            return f"{name} has {pts} points"
-        word = args[0] if args else "10"
-        bet = pts if word == "all" else int(word) if word.isdecimal() else 0
-        if not 0 < bet <= pts:
-            return f"{name}, bet between 1 and {pts} points (or all)"
-        if cmd == "!gamble":
-            change = bet if random.random() < 0.45 else -bet
-            shown = "won" if change > 0 else "lost"
-        else:  # !slots
-            reels = [random.choice("🍒🍋⭐💎") for _ in range(3)]
-            same = len(set(reels))
-            change = bet * 5 if same == 1 else 0 if same == 2 else -bet
-            outcome = "won" if change > 0 else "kept your bet" if change == 0 else "lost"
-            shown = " ".join(reels) + " " + outcome
-        total = redis("HINCRBY", "kick_points", uid, change)
-        amount = f" {abs(change)}" if change else ""
-        return f"{name}: {shown}{amount}. Balance: {total}"
-
-
-def reply_for(msg):
-    """Return the text to send for a chat message, or None."""
-    sender = msg["sender"]
-    if sender["user_id"] == bot_user_id:
-        return None
-    if msg["broadcaster"]["user_id"] != broadcaster_id:
-        return None
-    words = msg.get("content", "").strip().lower().split()
-    if not words:
-        return None
-    cmd, now = words[0], time.time()
-    if cmd in GAMES:  # cooldown is per viewer for games
-        key = (cmd, sender["user_id"])
-        if now - last_used.get(key, 0) < COOLDOWN:
-            return None
-        last_used[key] = now
-        try:
-            return play(cmd, words[1:], sender)
-        except Exception as e:
-            print("Game failed:", repr(e), flush=True)
-            return None
-    if cmd == "!commands":
-        text = "Commands: " + " ".join([*COMMANDS, *GAMES])
-    elif cmd in COMMANDS:
-        text = COMMANDS[cmd].format(user=sender["username"])
-    else:
-        return None
-    if now - last_used.get(cmd, 0) < COOLDOWN:
-        return None
-    last_used[cmd] = now
-    return text
-
-
+# ---------- Flask ----------
 app = Flask(__name__)
 
+@app.route("/")
+def index():
+    return "Kick bot running."
 
-pending = {}  # login state -> PKCE verifier
+@app.route("/login")
+def login():
+    key = request.args.get("key", "")
+    if not ADMIN_KEY or not hmac.compare_digest(key, ADMIN_KEY):
+        return "unauthorized", 401
+    verifier = base64.urlsafe_b64encode(
+        secrets.token_bytes(32)
+    ).rstrip(b"=").decode()
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()
+    ).rstrip(b"=").decode()
+    redis("SET", "pkce_verifier", verifier, "EX", 600)
+    params = {
+        "response_type": "code",
+        "client_id": CLIENT_ID,
+        "redirect_uri": f"{BASE_URL}/callback",
+        # channel:read is what /public/v1/channels (used by !uptime) requires
+        "scope": "user:read channel:read chat:write",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": secrets.token_urlsafe(16),
+    }
+    return redirect("https://id.kick.com/oauth/authorize?" + urlencode(params))
 
-
-@app.get("/")
-@app.get("/health")
-def health():
+@app.route("/callback")
+def callback():
+    code = request.args.get("code")
+    if not code:
+        return "missing code", 400
+    verifier = redis("GET", "pkce_verifier")
+    r = requests.post(
+        "https://id.kick.com/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": f"{BASE_URL}/callback",
+            "client_id": CLIENT_ID,
+            "client_secret": CLIENT_SECRET,
+            "code_verifier": verifier,
+        },
+        timeout=10,
+    )
+    if not r.ok:
+        return f"token error: {r.text}", 400
+    data = r.json()
+    data["expires_at"] = time.time() + data.get("expires_in", 3600)
+    save_tokens(data)
+    setup()
     return "ok"
 
-
-@app.get("/login")
-def login():
-    if not ADMIN_KEY or not secrets.compare_digest(
-            request.args.get("key", "").encode(), ADMIN_KEY.encode()):
-        abort(403)
-    verifier = secrets.token_urlsafe(64)
-    state = secrets.token_urlsafe(16)
-    pending[state] = verifier
-    challenge = base64.urlsafe_b64encode(
-        hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-    return redirect("https://id.kick.com/oauth/authorize?" + urlencode({
-        "response_type": "code", "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI, "scope": "user:read channel:read chat:write",
-        "code_challenge": challenge, "code_challenge_method": "S256", "state": state}))
-
-
-@app.get("/callback")
-def callback():
-    verifier = pending.pop(request.args.get("state", ""), None)
-    code = request.args.get("code")
-    if not verifier or not code:
-        abort(400)
-    save_token(check(http.post(TOKEN_URL, data={
-        "grant_type": "authorization_code", "client_id": CLIENT_ID,
-        "client_secret": CLIENT_SECRET, "redirect_uri": REDIRECT_URI,
-        "code_verifier": verifier, "code": code}, timeout=15)))
-    start()
-    return "Logged in. Check the Render logs to confirm the account name."
-
-
-@app.post("/webhook")
+@app.route("/webhook", methods=["POST"])
 def webhook():
-    mid = request.headers.get("Kick-Event-Message-Id", "")
-    ts = request.headers.get("Kick-Event-Message-Timestamp", "")
     body = request.get_data()
-    if public_key is None or bot_user_id is None:
-        with setup_lock:
-            if public_key is None or bot_user_id is None:
-                print("Running setup from webhook", flush=True)
-                start()
-        if public_key is None:
-            abort(503)
-    try:
-        public_key.verify(
-            base64.b64decode(request.headers.get("Kick-Event-Signature", "")),
-            f"{mid}.{ts}.".encode() + body, padding.PKCS1v15(), hashes.SHA256())
-    except (InvalidSignature, ValueError):
-        abort(401)
-    if mid in seen:
-        return "", 200
-    seen[mid] = True
-    if len(seen) > 1000:
-        seen.pop(next(iter(seen)))
-    if request.headers.get("Kick-Event-Type") == "chat.message.sent":
-        msg = json.loads(body)
-        content = msg.get("content") or ""
-        print(f"{msg['sender']['username']}: {content}", flush=True)
-        text = reply_for(msg)
-        if content.startswith("!"):
-            print("reply:", text, "| sender:", msg["sender"]["user_id"],
-                  "bot:", bot_user_id, "| channel:", msg["broadcaster"]["user_id"],
-                  "expected:", broadcaster_id, flush=True)
-        if text:
-            threading.Thread(target=send, args=(text,), daemon=True).start()
-    return "", 200
+    sig = request.headers.get("Kick-Signature", "")
+    if not verify_signature(body, sig):
+        return "invalid signature", 401
+    payload = request.get_json(force=True, silent=True) or {}
+    if payload.get("name") == "chat.message.sent":
+        data = payload.get("data", {})
+        user = (data.get("sender") or {}).get("username", "")
+        content = data.get("content", "")
+        broadcaster = (data.get("broadcaster") or {}).get("username", CHANNEL)
+        if broadcaster.lower() != CHANNEL.lower():
+            return "ignored", 200
+        reply = reply_for(user, content)
+        if reply:
+            send_chat(reply)
+    return "ok", 200
 
-
-if CLIENT_ID and REDIS_URL:
-    threading.Thread(target=start, daemon=True).start()
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
