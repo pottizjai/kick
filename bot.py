@@ -17,7 +17,6 @@ BOT_NAME = os.getenv("BOT_NAME", "pottizjai")
 
 API = "https://api.kick.com/public/v1"
 TOKEN_URL = "https://id.kick.com/oauth/token"
-# RENDER_EXTERNAL_URL is set by Render automatically
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:8000").rstrip("/")
 REDIRECT_URI = f"{BASE_URL}/callback"
 ADMIN_KEY = os.getenv("ADMIN_KEY", "")
@@ -36,7 +35,6 @@ COMMANDS = {
 }
 COOLDOWN = 5  # seconds before the same command can fire again
 
-# fun commands (points are pretend and have no money value)
 GAMES = (
     "!points", "!gamble", "!slots", "!dice", "!flip", "!8ball", "!love", "!rps",
     "!hug", "!highfive", "!cookie",
@@ -49,6 +47,7 @@ START_POINTS = 100
 # ============================================================
 # STREAMER QUOTES — ADD YOUR QUOTES HERE
 # One quote per line inside the list. Picked at random by !quote.
+# For PERMANENT quotes, add them directly here.
 # ============================================================
 STREAMER_QUOTES = [
     "BAN THAT GUY",
@@ -56,8 +55,7 @@ STREAMER_QUOTES = [
     # "another quote here",
 ]
 
-# Quotes added via "!quote add <text>" (in-memory only, resets on restart).
-# For PERMANENT quotes, add them directly to STREAMER_QUOTES above.
+# Quotes added via "!quote add <text>" (in-memory, resets on restart)
 chat_quotes = []
 
 DAD_JOKES = [
@@ -83,7 +81,7 @@ CANCEL_LINES = [
     "cancel denied, -100 aura",
     "the cancel button broke, try again never",
     "you're cancelled? bold of you to think you had status",
-    "cancel culture strikes again — -50 aura",
+    "cancel culture strikes again -50 aura",
 ]
 
 
@@ -139,7 +137,6 @@ setup_lock = threading.Lock()
 
 
 def setup():
-    """Find the channel, fetch Kick's signing key, subscribe to its chat."""
     global broadcaster_id, public_key
     pem = check(http.get(f"{API}/public-key", timeout=15))["data"]["public_key"]
     public_key = serialization.load_pem_public_key(pem.encode())
@@ -174,7 +171,6 @@ def start():
 
 # ---------- chat ----------
 def send(text):
-    # if still running after 20s, print where every thread is stuck
     faulthandler.dump_traceback_later(20)
     try:
         print("Sending:", text, flush=True)
@@ -194,21 +190,20 @@ last_used = {}
 seen = {}
 points_lock = threading.Lock()
 
-# ---------- in-memory state for viewer interaction commands ----------
-user_ids = {}           # lowercase username -> uid  (for @mention resolution)
-usernames = {}          # uid -> display username
-recent_chatters = {}    # uid -> username (insertion order = recency)
-pending_duels = {}      # target_uid -> duel dict
+# ---------- in-memory state (NO Redis here — avoids the deadlock) ----------
+user_ids = {}            # lowercase username -> uid  (for @mention resolution)
+usernames = {}           # uid -> display username
+recent_chatters = {}     # uid -> username (insertion order = recency)
+pending_duels = {}       # target_uid -> duel dict
 duels_lock = threading.Lock()
 
 
 def track_user(sender):
-    """Remember who's chatting (in-memory only, no Redis)."""
     uid = sender["user_id"]
     uname = sender["username"]
     user_ids[uname.lower()] = uid
     usernames[uid] = uname
-    recent_chatters.pop(uid, None)  # move to end for recency
+    recent_chatters.pop(uid, None)
     recent_chatters[uid] = uname
     if len(recent_chatters) > 200:
         oldest_uid = next(iter(recent_chatters))
@@ -220,7 +215,7 @@ def track_user(sender):
 def get_points(uid):
     redis("HSETNX", "kick_points", uid, START_POINTS)
     pts = int(redis("HGET", "kick_points", uid))
-    if pts <= 0:  # free refill when broke
+    if pts <= 0:
         pts = START_POINTS
         redis("HSET", "kick_points", uid, pts)
     return pts
@@ -256,10 +251,10 @@ def play(cmd, args, sender):
             comment = "needs work"
         else:
             comment = "negative rizz 💀"
-        return f"{name} rizz: {score}/100 — {comment}"
+        return f"{name} rizz: {score}/100 - {comment}"
     if cmd == "!risk":
         score = random.randint(0, 100)
-        return f"{name} is {score}% risky — proceed with caution ⚠️"
+        return f"{name} is {score}% risky - proceed with caution ⚠️"
     if cmd == "!braincells":
         n = int(hashlib.md5(name.lower().encode()).hexdigest(), 16) % 100
         return f"{name} has {n} braincells remaining 🧠"
@@ -299,7 +294,7 @@ def play(cmd, args, sender):
         scrambled = "".join(chars)
         if scrambled == word:
             scrambled = word[::-1]
-        return f"{name} 🔀 {scrambled} — unscramble it!"
+        return f"{name} 🔀 {scrambled} - unscramble it!"
 
     # ---- banter ----
     if cmd == "!cancel":
@@ -307,15 +302,15 @@ def play(cmd, args, sender):
 
     if cmd == "!1v1":
         if args:
-            target_name_lower = args[0].lstrip("@")
+            target_name_lower = args[0].lstrip("@").lower()
             target_uid = user_ids.get(target_name_lower)
             if not target_uid:
-                return f"{name}, I don't know @{target_name_lower} yet (they need to chat first)"
-            target_display = usernames.get(target_uid, target_name_lower)
+                return f"{name}, I don't know @{args[0].lstrip('@')} yet (they need to chat first)"
+            target_display = usernames.get(target_uid, args[0].lstrip("@"))
         else:
             candidates = [u for u in recent_chatters if u != uid]
             if not candidates:
-                return f"{name}, no one to duel — tag someone with !1v1 @user"
+                return f"{name}, no one to duel - tag someone with !1v1 @user"
             target_uid = random.choice(candidates)
             target_display = recent_chatters[target_uid]
 
@@ -325,7 +320,7 @@ def play(cmd, args, sender):
         with duels_lock:
             existing = pending_duels.get(target_uid)
             if existing and time.time() < existing["expires"]:
-                return f"{name}, {target_display} already has a pending duel — wait for it to finish"
+                return f"{name}, {target_display} already has a pending duel - wait for it to finish"
             if existing:
                 pending_duels.pop(target_uid, None)
             pending_duels[target_uid] = {
@@ -375,7 +370,7 @@ def handle_duel_response(target_uid, target_name, response):
                 winner, loser = challenger_name, target_name
             else:
                 winner, loser = target_name, challenger_name
-            return f"🥊 {challenger_name} vs {target_name} — {winner} WINS! {loser} takes the L"
+            return f"🥊 {challenger_name} vs {target_name} - {winner} WINS! {loser} takes the L"
         return (f"{target_name} denied the 1v1. {challenger_name} wins by default 🏆 "
                 f"(-100 aura for {target_name})")
 
@@ -423,3 +418,127 @@ def reply_for(msg):
             duel_reply = handle_duel_response(uid, uname, clean)
         except Exception as e:
             print("Duel response failed:", repr(e), flush=True)
+            return None
+        return duel_reply
+
+    words = content_lower.split()
+    if not words:
+        return None
+    cmd, now = words[0], time.time()
+
+    # !quote has special handling for "add" — must be handled before generic dispatch
+    if cmd == "!quote":
+        key = ("!quote", uid)
+        if now - last_used.get(key, 0) < COOLDOWN:
+            return None
+        last_used[key] = now
+        try:
+            return handle_quote(content, sender)
+        except Exception as e:
+            print("quote failed:", repr(e), flush=True)
+            return None
+
+    if cmd in GAMES:
+        key = (cmd, uid)
+        if now - last_used.get(key, 0) < COOLDOWN:
+            return None
+        last_used[key] = now
+        try:
+            return play(cmd, words[1:], sender)
+        except Exception as e:
+            print("Game failed:", repr(e), flush=True)
+            return None
+
+    if cmd == "!commands" or cmd == "!command":
+        text = "Commands: " + " ".join([*COMMANDS, *GAMES, "!quote", "!commands"])
+    elif cmd in COMMANDS:
+        text = COMMANDS[cmd].format(user=uname)
+    else:
+        return None
+
+    if now - last_used.get(cmd, 0) < COOLDOWN:
+        return None
+    last_used[cmd] = now
+    return text
+
+
+# ---------- Flask ----------
+app = Flask(__name__)
+pending = {}  # login state -> PKCE verifier
+
+
+@app.get("/")
+@app.get("/health")
+def health():
+    return "ok"
+
+
+@app.get("/login")
+def login():
+    if not ADMIN_KEY or not secrets.compare_digest(
+            request.args.get("key", "").encode(), ADMIN_KEY.encode()):
+        abort(403)
+    verifier = secrets.token_urlsafe(64)
+    state = secrets.token_urlsafe(16)
+    pending[state] = verifier
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    return redirect("https://id.kick.com/oauth/authorize?" + urlencode({
+        "response_type": "code", "client_id": CLIENT_ID,
+        "redirect_uri": REDIRECT_URI, "scope": "user:read channel:read chat:write",
+        "code_challenge": challenge, "code_challenge_method": "S256", "state": state}))
+
+
+@app.get("/callback")
+def callback():
+    verifier = pending.pop(request.args.get("state", ""), None)
+    code = request.args.get("code")
+    if not verifier or not code:
+        abort(400)
+    save_token(check(http.post(TOKEN_URL, data={
+        "grant_type": "authorization_code", "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET, "redirect_uri": REDIRECT_URI,
+        "code_verifier": verifier, "code": code}, timeout=15)))
+    start()
+    return "Logged in. Check the Render logs to confirm the account name."
+
+
+@app.post("/webhook")
+def webhook():
+    mid = request.headers.get("Kick-Event-Message-Id", "")
+    ts = request.headers.get("Kick-Event-Message-Timestamp", "")
+    body = request.get_data()
+    if public_key is None or bot_user_id is None:
+        with setup_lock:
+            if public_key is None or bot_user_id is None:
+                print("Running setup from webhook", flush=True)
+                start()
+        if public_key is None:
+            abort(503)
+    try:
+        public_key.verify(
+            base64.b64decode(request.headers.get("Kick-Event-Signature", "")),
+            f"{mid}.{ts}.".encode() + body, padding.PKCS1v15(), hashes.SHA256())
+    except (InvalidSignature, ValueError):
+        abort(401)
+    if mid in seen:
+        return "", 200
+    seen[mid] = True
+    if len(seen) > 1000:
+        seen.pop(next(iter(seen)))
+    if request.headers.get("Kick-Event-Type") == "chat.message.sent":
+        msg = json.loads(body)
+        content = msg.get("content") or ""
+        print(f"{msg['sender']['username']}: {content}", flush=True)
+        text = reply_for(msg)
+        if content.startswith("!"):
+            print("reply:", text, "| sender:", msg["sender"]["user_id"],
+                  "bot:", bot_user_id, "| channel:", msg["broadcaster"]["user_id"],
+                  "expected:", broadcaster_id, flush=True)
+        if text:
+            threading.Thread(target=send, args=(text,), daemon=True).start()
+    return "", 200
+
+
+if CLIENT_ID and REDIS_URL:
+    threading.Thread(target=start, daemon=True).start()
