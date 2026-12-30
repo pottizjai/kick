@@ -129,7 +129,7 @@ def send(text):
             "content": text[:500]}, timeout=15))
         print(f"[{BOT_NAME}] {text}", flush=True)
     except Exception as e:
-        print("Send failed:", e)
+        print("Send failed:", e, flush=True)
 
 
 last_used = {}
