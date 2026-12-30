@@ -30,8 +30,8 @@ http.trust_env = False
 
 # ---------- EDIT YOUR COMMANDS HERE ----------
 COMMANDS = {
-    "!discord": "Join the Discord: https://discord.gg/jai",
-    "!socials": "Instagram : https://instagram.com/whatisjai",
+    "!discord": "Join the Discord: discord.gg/jai",
+    "!socials": "Instagram : instagram.com/whatisjai",
     "!lurk": "{user} is now lurking. Enjoy!",
 }
 COOLDOWN = 5  # seconds before the same command can fire again
