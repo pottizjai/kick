@@ -1,7 +1,7 @@
 """pottizjai - Kick chat bot, hosted on Render.
 Log in once at https://YOUR-APP.onrender.com/login?key=YOUR_ADMIN_KEY
 """
-import base64, faulthandler, hashlib, json, os, secrets, threading, time
+import base64, faulthandler, hashlib, json, os, random, secrets, threading, time
 from urllib.parse import urlencode
 
 import requests
@@ -35,6 +35,10 @@ COMMANDS = {
     "!lurk": "{user} is now lurking. Enjoy!",
 }
 COOLDOWN = 5  # seconds before the same command can fire again
+
+# fun commands (points are pretend and have no money value)
+GAMES = ("!points", "!gamble", "!slots", "!dice", "!flip", "!8ball", "!love", "!rps")
+START_POINTS = 100
 
 
 def check(r):
@@ -142,6 +146,58 @@ def send(text):
 
 last_used = {}
 seen = {}
+points_lock = threading.Lock()
+
+
+def get_points(uid):
+    redis("HSETNX", "kick_points", uid, START_POINTS)
+    pts = int(redis("HGET", "kick_points", uid))
+    if pts <= 0:  # free refill when broke
+        pts = START_POINTS
+        redis("HSET", "kick_points", uid, pts)
+    return pts
+
+
+def play(cmd, args, sender):
+    name, uid = sender["username"], sender["user_id"]
+    if cmd == "!dice":
+        return f"{name} rolled a {random.randint(1, 6)}"
+    if cmd == "!flip":
+        return f"{name} flipped {random.choice(['heads', 'tails'])}"
+    if cmd == "!8ball":
+        return f"{name}: " + random.choice(["Yes", "No", "Maybe", "Ask again later",
+                                            "Definitely", "Not a chance"])
+    if cmd == "!love":
+        target = " ".join(args) or "chess"
+        return f"{name} + {target} = {random.randint(0, 100)}% love"
+    if cmd == "!rps":
+        if not args or args[0] not in ("rock", "paper", "scissors"):
+            return f"{name}, use !rps rock, paper or scissors"
+        mine = random.choice(["rock", "paper", "scissors"])
+        beats = {"rock": "scissors", "paper": "rock", "scissors": "paper"}
+        result = "Draw" if mine == args[0] else "You win" if beats[args[0]] == mine else "I win"
+        return f"{name}: I picked {mine}. {result}!"
+
+    with points_lock:
+        pts = get_points(uid)
+        if cmd == "!points":
+            return f"{name} has {pts} points"
+        word = args[0] if args else "10"
+        bet = pts if word == "all" else int(word) if word.isdecimal() else 0
+        if not 0 < bet <= pts:
+            return f"{name}, bet between 1 and {pts} points (or all)"
+        if cmd == "!gamble":
+            change = bet if random.random() < 0.45 else -bet
+            shown = "won" if change > 0 else "lost"
+        else:  # !slots
+            reels = [random.choice("🍒🍋⭐💎") for _ in range(3)]
+            same = len(set(reels))
+            change = bet * 5 if same == 1 else 0 if same == 2 else -bet
+            outcome = "won" if change > 0 else "kept your bet" if change == 0 else "lost"
+            shown = " ".join(reels) + " " + outcome
+        total = redis("HINCRBY", "kick_points", uid, change)
+        amount = f" {abs(change)}" if change else ""
+        return f"{name}: {shown}{amount}. Balance: {total}"
 
 
 def reply_for(msg):
@@ -155,8 +211,18 @@ def reply_for(msg):
     if not words:
         return None
     cmd, now = words[0], time.time()
+    if cmd in GAMES:  # cooldown is per viewer for games
+        key = (cmd, sender["user_id"])
+        if now - last_used.get(key, 0) < COOLDOWN:
+            return None
+        last_used[key] = now
+        try:
+            return play(cmd, words[1:], sender)
+        except Exception as e:
+            print("Game failed:", repr(e), flush=True)
+            return None
     if cmd == "!commands":
-        text = "Commands: " + " ".join(COMMANDS)
+        text = "Commands: " + " ".join([*COMMANDS, *GAMES])
     elif cmd in COMMANDS:
         text = COMMANDS[cmd].format(user=sender["username"])
     else:
