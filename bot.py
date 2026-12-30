@@ -85,6 +85,7 @@ def bearer(token):
 broadcaster_id = None
 bot_user_id = None
 public_key = None
+setup_lock = threading.Lock()
 
 
 def setup():
@@ -124,12 +125,13 @@ def start():
 # ---------- chat ----------
 def send(text):
     try:
-        check(http.post(f"{API}/chat", headers=bearer(bot_token()), json={
+        print("Sending:", text, flush=True)
+        r = http.post(f"{API}/chat", headers=bearer(bot_token()), json={
             "type": "user", "broadcaster_user_id": broadcaster_id,
-            "content": text[:500]}, timeout=15))
-        print(f"[{BOT_NAME}] {text}", flush=True)
+            "content": text[:500]}, timeout=15)
+        print("Kick replied:", r.status_code, r.text[:500], flush=True)
     except Exception as e:
-        print("Send failed:", e, flush=True)
+        print("Send failed:", repr(e), flush=True)
 
 
 last_used = {}
@@ -206,8 +208,13 @@ def webhook():
     mid = request.headers.get("Kick-Event-Message-Id", "")
     ts = request.headers.get("Kick-Event-Message-Timestamp", "")
     body = request.get_data()
-    if public_key is None:
-        abort(503)
+    if public_key is None or bot_user_id is None:
+        with setup_lock:
+            if public_key is None or bot_user_id is None:
+                print("Running setup from webhook", flush=True)
+                start()
+        if public_key is None:
+            abort(503)
     try:
         public_key.verify(
             base64.b64decode(request.headers.get("Kick-Event-Signature", "")),
@@ -221,8 +228,13 @@ def webhook():
         seen.pop(next(iter(seen)))
     if request.headers.get("Kick-Event-Type") == "chat.message.sent":
         msg = json.loads(body)
-        print(f"{msg['sender']['username']}: {msg.get('content')}", flush=True)
+        content = msg.get("content") or ""
+        print(f"{msg['sender']['username']}: {content}", flush=True)
         text = reply_for(msg)
+        if content.startswith("!"):
+            print("reply:", text, "| sender:", msg["sender"]["user_id"],
+                  "bot:", bot_user_id, "| channel:", msg["broadcaster"]["user_id"],
+                  "expected:", broadcaster_id, flush=True)
         if text:
             threading.Thread(target=send, args=(text,), daemon=True).start()
     return "", 200
