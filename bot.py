@@ -1,7 +1,7 @@
 """pottizjai - Kick chat bot, hosted on Render.
 Log in once at https://YOUR-APP.onrender.com/login?key=YOUR_ADMIN_KEY
 """
-import base64, hashlib, json, os, secrets, threading, time
+import base64, faulthandler, hashlib, json, os, secrets, threading, time
 from urllib.parse import urlencode
 
 import requests
@@ -124,14 +124,20 @@ def start():
 
 # ---------- chat ----------
 def send(text):
+    # if still running after 20s, print where every thread is stuck
+    faulthandler.dump_traceback_later(20)
     try:
         print("Sending:", text, flush=True)
-        r = http.post(f"{API}/chat", headers=bearer(bot_token()), json={
+        token = bot_token()
+        print("Got token, posting to Kick", flush=True)
+        r = http.post(f"{API}/chat", headers=bearer(token), json={
             "type": "user", "broadcaster_user_id": broadcaster_id,
             "content": text[:500]}, timeout=15)
         print("Kick replied:", r.status_code, r.text[:500], flush=True)
     except Exception as e:
         print("Send failed:", repr(e), flush=True)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 last_used = {}
