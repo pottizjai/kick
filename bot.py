@@ -26,6 +26,7 @@ REDIS_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
 
 http = requests.Session()
 http.headers["User-Agent"] = f"{BOT_NAME}-bot/1.0"
+http.trust_env = False
 
 # ---------- EDIT YOUR COMMANDS HERE ----------
 COMMANDS = {
