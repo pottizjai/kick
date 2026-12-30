@@ -26,19 +26,65 @@ REDIS_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
 
 http = requests.Session()
 http.headers["User-Agent"] = f"{BOT_NAME}-bot/1.0"
-http.trust_env = False
+http.trust_env = False  # skip .netrc lookup (fixes Python 3.14 import-lock deadlock)
 
 # ---------- EDIT YOUR COMMANDS HERE ----------
 COMMANDS = {
-    "!discord": "Join the Discord: discord.gg/jai",
-    "!socials": "Instagram : instagram.com/whatisjai",
+    "!discord": "Join the Discord: https://discord.gg/jai",
+    "!socials": "Instagram : https://instagram.com/whatisjai",
     "!lurk": "{user} is now lurking. Enjoy!",
 }
 COOLDOWN = 5  # seconds before the same command can fire again
 
 # fun commands (points are pretend and have no money value)
-GAMES = ("!points", "!gamble", "!slots", "!dice", "!flip", "!8ball", "!love", "!rps")
+GAMES = (
+    "!points", "!gamble", "!slots", "!dice", "!flip", "!8ball", "!love", "!rps",
+    "!hug", "!highfive", "!cookie",
+    "!rizz", "!risk", "!braincells", "!shrimp",
+    "!dadjoke", "!jumble", "!coinflip",
+    "!cancel", "!1v1",
+)
 START_POINTS = 100
+
+# ============================================================
+# STREAMER QUOTES — ADD YOUR QUOTES HERE
+# One quote per line inside the list. Picked at random by !quote.
+# ============================================================
+STREAMER_QUOTES = [
+    "BAN THAT GUY",
+    # add more below, one per line:
+    # "another quote here",
+]
+
+# Quotes added via "!quote add <text>" (in-memory only, resets on restart).
+# For PERMANENT quotes, add them directly to STREAMER_QUOTES above.
+chat_quotes = []
+
+DAD_JOKES = [
+    "Why don't scientists trust atoms? Because they make up everything!",
+    "I'm reading a book about anti-gravity. It's impossible to put down!",
+    "Why did the scarecrow win an award? He was outstanding in his field!",
+    "What do you call a fake noodle? An impasta!",
+    "Why don't eggs tell jokes? They'd crack each other up!",
+    "I used to hate facial hair, but then it grew on me.",
+    "What do you call a bear with no teeth? A gummy bear!",
+    "Why did the math book look sad? It had too many problems.",
+    "I'm on a seafood diet. I see food and I eat it.",
+    "What do you call cheese that isn't yours? Nacho cheese!",
+]
+
+JUMBLE_WORDS = [
+    "stream", "chat", "kick", "pizza", "gaming", "victory", "banana",
+    "rocket", "wizard", "dragon", "coffee", "monster", "legend",
+]
+
+CANCEL_LINES = [
+    "you can't cancel the stream, you can only cancel yourself",
+    "cancel denied, -100 aura",
+    "the cancel button broke, try again never",
+    "you're cancelled? bold of you to think you had status",
+    "cancel culture strikes again — -50 aura",
+]
 
 
 def check(r):
@@ -148,6 +194,28 @@ last_used = {}
 seen = {}
 points_lock = threading.Lock()
 
+# ---------- in-memory state for viewer interaction commands ----------
+user_ids = {}           # lowercase username -> uid  (for @mention resolution)
+usernames = {}          # uid -> display username
+recent_chatters = {}    # uid -> username (insertion order = recency)
+pending_duels = {}      # target_uid -> duel dict
+duels_lock = threading.Lock()
+
+
+def track_user(sender):
+    """Remember who's chatting (in-memory only, no Redis)."""
+    uid = sender["user_id"]
+    uname = sender["username"]
+    user_ids[uname.lower()] = uid
+    usernames[uid] = uname
+    recent_chatters.pop(uid, None)  # move to end for recency
+    recent_chatters[uid] = uname
+    if len(recent_chatters) > 200:
+        oldest_uid = next(iter(recent_chatters))
+        oldest_name = recent_chatters.pop(oldest_uid)
+        user_ids.pop(oldest_name.lower(), None)
+        usernames.pop(oldest_uid, None)
+
 
 def get_points(uid):
     redis("HSETNX", "kick_points", uid, START_POINTS)
@@ -160,13 +228,56 @@ def get_points(uid):
 
 def play(cmd, args, sender):
     name, uid = sender["username"], sender["user_id"]
+
+    # ---- viewer interaction ----
+    if cmd == "!hug":
+        if args:
+            return f"{name} hugs {args[0]}! 🤗"
+        return f"{name} hugs everyone in chat! 🤗"
+    if cmd == "!highfive":
+        if args:
+            return f"{name} highfives {args[0]}! 🙌"
+        return f"{name} highfives everyone in chat! 🙌"
+    if cmd == "!cookie":
+        if args:
+            return f"{name} gives {args[0]} a cookie! 🍪"
+        return f"{name} gives everyone cookies! 🍪"
+
+    # ---- RNG / roasts / slang ----
+    if cmd == "!rizz":
+        score = random.randint(0, 100)
+        if score >= 90:
+            comment = "unreal rizz 😎"
+        elif score >= 70:
+            comment = "solid rizz"
+        elif score >= 50:
+            comment = "mid rizz"
+        elif score >= 30:
+            comment = "needs work"
+        else:
+            comment = "negative rizz 💀"
+        return f"{name} rizz: {score}/100 — {comment}"
+    if cmd == "!risk":
+        score = random.randint(0, 100)
+        return f"{name} is {score}% risky — proceed with caution ⚠️"
+    if cmd == "!braincells":
+        n = int(hashlib.md5(name.lower().encode()).hexdigest(), 16) % 100
+        return f"{name} has {n} braincells remaining 🧠"
+    if cmd == "!shrimp":
+        n = int(hashlib.md5((name.lower() + "shrimp").encode()).hexdigest(), 16) % 50 + 1
+        return f"{name} has been turned into a shrimp (size: {n}cm) 🦐"
+    if cmd == "!dadjoke":
+        return random.choice(DAD_JOKES)
+
+    # ---- existing games ----
     if cmd == "!dice":
         return f"{name} rolled a {random.randint(1, 6)}"
-    if cmd == "!flip":
+    if cmd == "!flip" or cmd == "!coinflip":
         return f"{name} flipped {random.choice(['heads', 'tails'])}"
     if cmd == "!8ball":
         return f"{name}: " + random.choice(["Yes", "No", "Maybe", "Ask again later",
-                                            "Definitely", "Not a chance"])
+                                            "Definitely", "Not a chance",
+                                            "skill issue", "bet", "no shot"])
     if cmd == "!love":
         target = " ".join(args) or "chess"
         return f"{name} + {target} = {random.randint(0, 100)}% love"
@@ -178,6 +289,55 @@ def play(cmd, args, sender):
         result = "Draw" if mine == args[0] else "You win" if beats[args[0]] == mine else "I win"
         return f"{name}: I picked {mine}. {result}!"
 
+    # ---- jumble ----
+    if cmd == "!jumble":
+        word = args[0] if args else random.choice(JUMBLE_WORDS)
+        if len(word) < 2:
+            return f"{name}, jumble needs a word with 2+ letters"
+        chars = list(word)
+        random.shuffle(chars)
+        scrambled = "".join(chars)
+        if scrambled == word:
+            scrambled = word[::-1]
+        return f"{name} 🔀 {scrambled} — unscramble it!"
+
+    # ---- banter ----
+    if cmd == "!cancel":
+        return random.choice(CANCEL_LINES)
+
+    if cmd == "!1v1":
+        if args:
+            target_name_lower = args[0].lstrip("@")
+            target_uid = user_ids.get(target_name_lower)
+            if not target_uid:
+                return f"{name}, I don't know @{target_name_lower} yet (they need to chat first)"
+            target_display = usernames.get(target_uid, target_name_lower)
+        else:
+            candidates = [u for u in recent_chatters if u != uid]
+            if not candidates:
+                return f"{name}, no one to duel — tag someone with !1v1 @user"
+            target_uid = random.choice(candidates)
+            target_display = recent_chatters[target_uid]
+
+        if target_uid == uid:
+            return f"{name}, you can't 1v1 yourself"
+
+        with duels_lock:
+            existing = pending_duels.get(target_uid)
+            if existing and time.time() < existing["expires"]:
+                return f"{name}, {target_display} already has a pending duel — wait for it to finish"
+            if existing:
+                pending_duels.pop(target_uid, None)
+            pending_duels[target_uid] = {
+                "challenger_uid": uid,
+                "challenger_name": name,
+                "target_name": target_display,
+                "expires": time.time() + 10,
+            }
+        return (f"🥊 {name} challenges {target_display} to a 1v1! "
+                f"{target_display}: type accept or deny within 10s")
+
+    # ---- points commands ----
     with points_lock:
         pts = get_points(uid)
         if cmd == "!points":
@@ -200,6 +360,43 @@ def play(cmd, args, sender):
         return f"{name}: {shown}{amount}. Balance: {total}"
 
 
+def handle_duel_response(target_uid, target_name, response):
+    with duels_lock:
+        duel = pending_duels.get(target_uid)
+        if not duel:
+            return None
+        if time.time() > duel["expires"]:
+            pending_duels.pop(target_uid, None)
+            return f"too late {target_name}, the duel expired"
+        pending_duels.pop(target_uid, None)
+        challenger_name = duel["challenger_name"]
+        if response == "accept":
+            if random.random() < 0.5:
+                winner, loser = challenger_name, target_name
+            else:
+                winner, loser = target_name, challenger_name
+            return f"🥊 {challenger_name} vs {target_name} — {winner} WINS! {loser} takes the L"
+        return (f"{target_name} denied the 1v1. {challenger_name} wins by default 🏆 "
+                f"(-100 aura for {target_name})")
+
+
+def handle_quote(raw_content, sender):
+    name = sender["username"]
+    parts = raw_content.split(None, 2)
+    if len(parts) >= 2 and parts[1].lower() == "add":
+        if len(parts) < 3 or not parts[2].strip():
+            return f"{name}, use !quote add <text>"
+        text = parts[2].strip()
+        if len(text) > 150:
+            return f"{name}, quote too long (max 150 chars)"
+        chat_quotes.append(text)
+        return f'{name} added a quote: "{text}"'
+    all_quotes = STREAMER_QUOTES + chat_quotes
+    if not all_quotes:
+        return f"{name}, no quotes yet"
+    return f'💬 "{random.choice(all_quotes)}"'
+
+
 def reply_for(msg):
     """Return the text to send for a chat message, or None."""
     sender = msg["sender"]
@@ -207,110 +404,22 @@ def reply_for(msg):
         return None
     if msg["broadcaster"]["user_id"] != broadcaster_id:
         return None
-    words = msg.get("content", "").strip().lower().split()
-    if not words:
-        return None
-    cmd, now = words[0], time.time()
-    if cmd in GAMES:  # cooldown is per viewer for games
-        key = (cmd, sender["user_id"])
-        if now - last_used.get(key, 0) < COOLDOWN:
-            return None
-        last_used[key] = now
-        try:
-            return play(cmd, words[1:], sender)
-        except Exception as e:
-            print("Game failed:", repr(e), flush=True)
-            return None
-    if cmd == "!commands":
-        text = "Commands: " + " ".join([*COMMANDS, *GAMES])
-    elif cmd in COMMANDS:
-        text = COMMANDS[cmd].format(user=sender["username"])
-    else:
-        return None
-    if now - last_used.get(cmd, 0) < COOLDOWN:
-        return None
-    last_used[cmd] = now
-    return text
 
-
-app = Flask(__name__)
-
-
-pending = {}  # login state -> PKCE verifier
-
-
-@app.get("/")
-@app.get("/health")
-def health():
-    return "ok"
-
-
-@app.get("/login")
-def login():
-    if not ADMIN_KEY or not secrets.compare_digest(
-            request.args.get("key", "").encode(), ADMIN_KEY.encode()):
-        abort(403)
-    verifier = secrets.token_urlsafe(64)
-    state = secrets.token_urlsafe(16)
-    pending[state] = verifier
-    challenge = base64.urlsafe_b64encode(
-        hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-    return redirect("https://id.kick.com/oauth/authorize?" + urlencode({
-        "response_type": "code", "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI, "scope": "user:read channel:read chat:write",
-        "code_challenge": challenge, "code_challenge_method": "S256", "state": state}))
-
-
-@app.get("/callback")
-def callback():
-    verifier = pending.pop(request.args.get("state", ""), None)
-    code = request.args.get("code")
-    if not verifier or not code:
-        abort(400)
-    save_token(check(http.post(TOKEN_URL, data={
-        "grant_type": "authorization_code", "client_id": CLIENT_ID,
-        "client_secret": CLIENT_SECRET, "redirect_uri": REDIRECT_URI,
-        "code_verifier": verifier, "code": code}, timeout=15)))
-    start()
-    return "Logged in. Check the Render logs to confirm the account name."
-
-
-@app.post("/webhook")
-def webhook():
-    mid = request.headers.get("Kick-Event-Message-Id", "")
-    ts = request.headers.get("Kick-Event-Message-Timestamp", "")
-    body = request.get_data()
-    if public_key is None or bot_user_id is None:
-        with setup_lock:
-            if public_key is None or bot_user_id is None:
-                print("Running setup from webhook", flush=True)
-                start()
-        if public_key is None:
-            abort(503)
     try:
-        public_key.verify(
-            base64.b64decode(request.headers.get("Kick-Event-Signature", "")),
-            f"{mid}.{ts}.".encode() + body, padding.PKCS1v15(), hashes.SHA256())
-    except (InvalidSignature, ValueError):
-        abort(401)
-    if mid in seen:
-        return "", 200
-    seen[mid] = True
-    if len(seen) > 1000:
-        seen.pop(next(iter(seen)))
-    if request.headers.get("Kick-Event-Type") == "chat.message.sent":
-        msg = json.loads(body)
-        content = msg.get("content") or ""
-        print(f"{msg['sender']['username']}: {content}", flush=True)
-        text = reply_for(msg)
-        if content.startswith("!"):
-            print("reply:", text, "| sender:", msg["sender"]["user_id"],
-                  "bot:", bot_user_id, "| channel:", msg["broadcaster"]["user_id"],
-                  "expected:", broadcaster_id, flush=True)
-        if text:
-            threading.Thread(target=send, args=(text,), daemon=True).start()
-    return "", 200
+        track_user(sender)
+    except Exception as e:
+        print("track_user failed:", repr(e), flush=True)
 
+    uid = sender["user_id"]
+    uname = sender["username"]
+    content = msg.get("content") or ""
+    content_stripped = content.strip()
+    content_lower = content_stripped.lower()
 
-if CLIENT_ID and REDIS_URL:
-    threading.Thread(target=start, daemon=True).start()
+    # bare "accept" / "deny" responds to a pending duel
+    clean = content_lower.strip("!.,?")
+    if clean in ("accept", "deny"):
+        try:
+            duel_reply = handle_duel_response(uid, uname, clean)
+        except Exception as e:
+            print("Duel response failed:", repr(e), flush=True)
