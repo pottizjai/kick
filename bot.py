@@ -33,7 +33,7 @@ COMMANDS = {
     "!socials": "Instagram : https://instagram.com/whatisjai",
     "!lurk": "{user} is now lurking. Enjoy!",
 }
-COOLDOWN = 5  # seconds before the same command can fire again
+COOLDOWN = 5
 
 GAMES = (
     "!points", "!gamble", "!slots", "!dice", "!flip", "!8ball", "!love", "!rps",
@@ -45,17 +45,20 @@ GAMES = (
 START_POINTS = 100
 
 # ============================================================
+# CUSTOM COMMANDS — admin-managed, persisted in Redis
+# ============================================================
+ADMIN_USER_ID = "1990810"  # ambu_lance0 — only this user can !addcmd / !delcmd
+CUSTOM_CMDS_KEY = "kick_custom_commands"
+custom_cmds_cache = {"ts": 0.0, "data": {}}
+
+# ============================================================
 # STREAMER QUOTES — ADD YOUR QUOTES HERE
-# One quote per line inside the list. Picked at random by !quote.
-# For PERMANENT quotes, add them directly here.
 # ============================================================
 STREAMER_QUOTES = [
     "BAN THAT GUY",
     # add more below, one per line:
     # "another quote here",
 ]
-
-# Quotes added via "!quote add <text>" (in-memory, resets on restart)
 chat_quotes = []
 
 DAD_JOKES = [
@@ -191,10 +194,10 @@ seen = {}
 points_lock = threading.Lock()
 
 # ---------- in-memory state (NO Redis here — avoids the deadlock) ----------
-user_ids = {}            # lowercase username -> uid  (for @mention resolution)
-usernames = {}           # uid -> display username
-recent_chatters = {}     # uid -> username (insertion order = recency)
-pending_duels = {}       # target_uid -> duel dict
+user_ids = {}
+usernames = {}
+recent_chatters = {}
+pending_duels = {}
 duels_lock = threading.Lock()
 
 
@@ -219,6 +222,85 @@ def get_points(uid):
         pts = START_POINTS
         redis("HSET", "kick_points", uid, pts)
     return pts
+
+
+# ---------- custom command persistence ----------
+def load_custom_cmds(force=False):
+    """Fetch the custom-command hash from Redis, cached 10s."""
+    now = time.time()
+    if not force and now - custom_cmds_cache["ts"] < 10:
+        return custom_cmds_cache["data"]
+    raw = redis("HGETALL", CUSTOM_CMDS_KEY) or []
+    data = {}
+    for i in range(0, len(raw) - 1, 2):
+        data[raw[i]] = raw[i + 1]
+    custom_cmds_cache.update(ts=now, data=data)
+    return data
+
+
+def save_custom_cmd(cmd, output):
+    redis("HSET", CUSTOM_CMDS_KEY, cmd, output)
+    custom_cmds_cache["ts"] = 0.0
+
+
+def delete_custom_cmd(cmd):
+    redis("HDEL", CUSTOM_CMDS_KEY, cmd)
+    custom_cmds_cache["ts"] = 0.0
+
+
+def is_admin(sender):
+    return str(sender.get("user_id", "")) == ADMIN_USER_ID
+
+
+# ---------- custom command handlers ----------
+def handle_addcmd(raw_content, sender):
+    name = sender["username"]
+    if not is_admin(sender):
+        return f"{name}, you don't have permission to use !addcmd"
+    parts = raw_content.split(None, 2)
+    if len(parts) < 3:
+        return f"{name}, use !addcmd !newcmd <output text>"
+    cmd = parts[1].strip().lower()
+    output = parts[2].strip()
+    if not cmd.startswith("!"):
+        cmd = "!" + cmd
+    if len(cmd) < 2 or " " in cmd:
+        return f"{name}, command must be a single word starting with !"
+    if len(output) > 400:
+        return f"{name}, output too long (max 400 chars)"
+    save_custom_cmd(cmd, output)
+    return f"{name} added command {cmd}"
+
+
+def handle_delcmd(raw_content, sender):
+    name = sender["username"]
+    if not is_admin(sender):
+        return f"{name}, you don't have permission to use !delcmd"
+    parts = raw_content.split(None, 1)
+    if len(parts) < 2:
+        return f"{name}, use !delcmd !newcmd"
+    cmd = parts[1].strip().lower()
+    if not cmd.startswith("!"):
+        cmd = "!" + cmd
+    delete_custom_cmd(cmd)
+    return f"{name} deleted command {cmd}"
+
+
+def handle_quote(raw_content, sender):
+    name = sender["username"]
+    parts = raw_content.split(None, 2)
+    if len(parts) >= 2 and parts[1].lower() == "add":
+        if len(parts) < 3 or not parts[2].strip():
+            return f"{name}, use !quote add <text>"
+        text = parts[2].strip()
+        if len(text) > 150:
+            return f"{name}, quote too long (max 150 chars)"
+        chat_quotes.append(text)
+        return f'{name} added a quote: "{text}"'
+    all_quotes = STREAMER_QUOTES + chat_quotes
+    if not all_quotes:
+        return f"{name}, no quotes yet"
+    return f'💬 "{random.choice(all_quotes)}"'
 
 
 def play(cmd, args, sender):
@@ -375,23 +457,6 @@ def handle_duel_response(target_uid, target_name, response):
                 f"(-100 aura for {target_name})")
 
 
-def handle_quote(raw_content, sender):
-    name = sender["username"]
-    parts = raw_content.split(None, 2)
-    if len(parts) >= 2 and parts[1].lower() == "add":
-        if len(parts) < 3 or not parts[2].strip():
-            return f"{name}, use !quote add <text>"
-        text = parts[2].strip()
-        if len(text) > 150:
-            return f"{name}, quote too long (max 150 chars)"
-        chat_quotes.append(text)
-        return f'{name} added a quote: "{text}"'
-    all_quotes = STREAMER_QUOTES + chat_quotes
-    if not all_quotes:
-        return f"{name}, no quotes yet"
-    return f'💬 "{random.choice(all_quotes)}"'
-
-
 def reply_for(msg):
     """Return the text to send for a chat message, or None."""
     sender = msg["sender"]
@@ -426,7 +491,30 @@ def reply_for(msg):
         return None
     cmd, now = words[0], time.time()
 
-    # !quote has special handling for "add" — must be handled before generic dispatch
+    # !addcmd / !delcmd — admin only, takes raw content
+    if cmd == "!addcmd":
+        key = ("!addcmd", uid)
+        if now - last_used.get(key, 0) < COOLDOWN:
+            return None
+        last_used[key] = now
+        try:
+            return handle_addcmd(content, sender)
+        except Exception as e:
+            print("addcmd failed:", repr(e), flush=True)
+            return None
+
+    if cmd == "!delcmd":
+        key = ("!delcmd", uid)
+        if now - last_used.get(key, 0) < COOLDOWN:
+            return None
+        last_used[key] = now
+        try:
+            return handle_delcmd(content, sender)
+        except Exception as e:
+            print("delcmd failed:", repr(e), flush=True)
+            return None
+
+    # !quote — special "add" handling
     if cmd == "!quote":
         key = ("!quote", uid)
         if now - last_used.get(key, 0) < COOLDOWN:
@@ -449,8 +537,18 @@ def reply_for(msg):
             print("Game failed:", repr(e), flush=True)
             return None
 
+    # custom commands take priority over built-ins
+    custom = load_custom_cmds()
+    if cmd in custom:
+        if now - last_used.get(cmd, 0) < COOLDOWN:
+            return None
+        last_used[cmd] = now
+        return custom[cmd]
+
     if cmd == "!commands" or cmd == "!command":
-        text = "Commands: " + " ".join([*COMMANDS, *GAMES, "!quote", "!commands"])
+        custom_names = sorted(load_custom_cmds().keys())
+        text = "Commands: " + " ".join([*COMMANDS, *GAMES, "!quote",
+                                        *custom_names, "!commands"])
     elif cmd in COMMANDS:
         text = COMMANDS[cmd].format(user=uname)
     else:
@@ -464,7 +562,7 @@ def reply_for(msg):
 
 # ---------- Flask ----------
 app = Flask(__name__)
-pending = {}  # login state -> PKCE verifier
+pending = {}
 
 
 @app.get("/")
