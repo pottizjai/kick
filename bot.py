@@ -46,15 +46,17 @@ START_POINTS = 100
 
 # ============================================================
 # ADMIN COMMANDS
-# !addcmd / !delcmd / !gambling / !give / !take
+# !addcmd / !delcmd / !gambling / !on / !off / !give / !take
 # ============================================================
 ADMIN_USER_IDS = {"1990810", "105020398"}  # these users get the admin commands
 CUSTOM_CMDS_KEY = "kick_custom_commands"
 custom_cmds_cache = {"ts": 0.0, "data": {}}
 
 GAMBLING_OFF_KEY = "kick_gambling_off"
-GAMBLING_CMDS = ("!gamble", "!slots")
 MAX_GRANT = 1_000_000
+
+DISABLED_CMDS_KEY = "kick_disabled_commands"
+disabled_cache = {"ts": 0.0, "data": set()}
 
 # ============================================================
 # STREAMER QUOTES — ADD YOUR QUOTES HERE
@@ -303,13 +305,44 @@ def handle_gambling(args, sender):
         return "🎰 Gambling is now OPEN"
     if args == ["off"]:
         redis("SET", GAMBLING_OFF_KEY, "1")
+        with duels_lock:
+            pending_duels.clear()
         return "🚫 Gambling is now CLOSED"
     if len(args) == 2 and args[0] == "off" and args[1].isdecimal():
         minutes = int(args[1])
         if 1 <= minutes <= 1440:
             redis("SET", GAMBLING_OFF_KEY, "1", "EX", minutes * 60)
+            with duels_lock:
+                pending_duels.clear()
             return f"🚫 Gambling is CLOSED for {minutes} min"
     return f"{name}, use !gambling on, !gambling off or !gambling off <minutes>"
+
+
+# ---------- per-command on/off ----------
+def load_disabled():
+    """Fetch the switched-off commands from Redis, cached 10s."""
+    now = time.time()
+    if now - disabled_cache["ts"] >= 10:
+        disabled_cache.update(ts=now, data=set(redis("SMEMBERS", DISABLED_CMDS_KEY) or []))
+    return disabled_cache["data"]
+
+
+def handle_toggle(switch, args, sender):
+    name = sender["username"]
+    if len(args) != 1:
+        return f"{name}, use {switch} <command>, e.g. {switch} slots"
+    target = "!" + args[0].lstrip("!")
+    if target == "!command":
+        target = "!commands"
+    known = {*GAMES, *COMMANDS, "!quote", "!commands", *load_custom_cmds()}
+    if target not in known:
+        return f"{name}, I can't switch {target} (unknown or admin command)"
+    redis("SADD" if switch == "!off" else "SREM", DISABLED_CMDS_KEY, target)
+    disabled_cache["ts"] = 0.0
+    if switch == "!off" and target == "!1v1":
+        with duels_lock:
+            pending_duels.clear()
+    return f"{target} is now {'OFF' if switch == '!off' else 'ON'}"
 
 
 def handle_points_admin(cmd, args, sender):
@@ -461,9 +494,6 @@ def play(cmd, args, sender):
         return (f"🥊 {name} challenges {target_display} to a 1v1! "
                 f"{target_display}: type accept or deny within 10s")
 
-    if cmd in GAMBLING_CMDS and gambling_disabled():
-        return f"{name}, gambling is closed right now"
-
     # ---- points commands ----
     with points_lock:
         pts = get_points(uid)
@@ -541,13 +571,15 @@ def reply_for(msg):
         return None
     cmd, now = words[0], time.time()
 
-    # admin only: gambling switch and points (no cooldown)
-    if cmd in ("!gambling", "!give", "!take"):
+    # admin only: switches and points (no cooldown)
+    if cmd in ("!gambling", "!on", "!off", "!give", "!take"):
         if not is_admin(sender):
             return None
         try:
             if cmd == "!gambling":
                 return handle_gambling(words[1:], sender)
+            if cmd in ("!on", "!off"):
+                return handle_toggle(cmd, words[1:], sender)
             return handle_points_admin(cmd, words[1:], sender)
         except Exception as e:
             print(f"{cmd} failed:", repr(e), flush=True)
@@ -576,6 +608,15 @@ def reply_for(msg):
             print("delcmd failed:", repr(e), flush=True)
             return None
 
+    # switched-off commands get no reply (admin commands are handled above)
+    try:
+        disabled = load_disabled()
+    except Exception as e:
+        print("load_disabled failed:", repr(e), flush=True)
+        return None
+    if ("!commands" if cmd == "!command" else cmd) in disabled:
+        return None
+
     # !quote — special "add" handling
     if cmd == "!quote":
         key = ("!quote", uid)
@@ -594,6 +635,8 @@ def reply_for(msg):
             return None
         last_used[key] = now
         try:
+            if gambling_disabled():  # games off: stay completely silent
+                return None
             return play(cmd, words[1:], sender)
         except Exception as e:
             print("Game failed:", repr(e), flush=True)
@@ -609,8 +652,10 @@ def reply_for(msg):
 
     if cmd == "!commands" or cmd == "!command":
         custom_names = sorted(load_custom_cmds().keys())
-        text = "Commands: " + " ".join([*COMMANDS, *GAMES, "!quote",
-                                        *custom_names, "!commands"])
+        games = () if gambling_disabled() else GAMES
+        names = [*COMMANDS, *games, "!quote", *custom_names, "!commands"]
+        text = "Commands: " + " ".join(
+            n for n in dict.fromkeys(names) if n not in disabled)
     elif cmd in COMMANDS:
         text = COMMANDS[cmd].format(user=uname)
     else:
