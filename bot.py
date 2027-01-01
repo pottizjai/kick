@@ -45,11 +45,16 @@ GAMES = (
 START_POINTS = 100
 
 # ============================================================
-# CUSTOM COMMANDS — admin-managed, persisted in Redis
+# ADMIN COMMANDS
+# !addcmd / !delcmd / !gambling / !give / !take
 # ============================================================
-ADMIN_USER_IDS = {"1990810", "105020398"}  # only these users can !addcmd / !delcmd
+ADMIN_USER_IDS = {"1990810", "105020398"}  # these users get the admin commands
 CUSTOM_CMDS_KEY = "kick_custom_commands"
 custom_cmds_cache = {"ts": 0.0, "data": {}}
+
+GAMBLING_OFF_KEY = "kick_gambling_off"
+GAMBLING_CMDS = ("!gamble", "!slots")
+MAX_GRANT = 1_000_000
 
 # ============================================================
 # STREAMER QUOTES — ADD YOUR QUOTES HERE
@@ -247,6 +252,7 @@ def delete_custom_cmd(cmd):
     redis("HDEL", CUSTOM_CMDS_KEY, cmd)
     custom_cmds_cache["ts"] = 0.0
 
+
 def is_admin(sender):
     return str(sender.get("user_id", "")) in ADMIN_USER_IDS
 
@@ -283,6 +289,48 @@ def handle_delcmd(raw_content, sender):
         cmd = "!" + cmd
     delete_custom_cmd(cmd)
     return f"{name} deleted command {cmd}"
+
+
+# ---------- gambling switch + points admin ----------
+def gambling_disabled():
+    return redis("GET", GAMBLING_OFF_KEY) is not None
+
+
+def handle_gambling(args, sender):
+    name = sender["username"]
+    if args == ["on"]:
+        redis("DEL", GAMBLING_OFF_KEY)
+        return "🎰 Gambling is now OPEN"
+    if args == ["off"]:
+        redis("SET", GAMBLING_OFF_KEY, "1")
+        return "🚫 Gambling is now CLOSED"
+    if len(args) == 2 and args[0] == "off" and args[1].isdecimal():
+        minutes = int(args[1])
+        if 1 <= minutes <= 1440:
+            redis("SET", GAMBLING_OFF_KEY, "1", "EX", minutes * 60)
+            return f"🚫 Gambling is CLOSED for {minutes} min"
+    return f"{name}, use !gambling on, !gambling off or !gambling off <minutes>"
+
+
+def handle_points_admin(cmd, args, sender):
+    name = sender["username"]
+    if len(args) != 2 or not args[1].isdecimal() or not 0 < int(args[1]) <= MAX_GRANT:
+        return f"{name}, use {cmd} @user <amount>"
+    target = args[0].lstrip("@")
+    uid = user_ids.get(target)
+    if not uid:
+        return f"{name}, I don't know @{target} yet (they need to chat first)"
+    amount = int(args[1])
+    display = usernames.get(uid, target)
+
+    with points_lock:
+        pts = get_points(uid)
+        change = amount if cmd == "!give" else -min(amount, pts)
+        total = redis("HINCRBY", "kick_points", uid, change)
+
+    verb = "gave" if cmd == "!give" else "took"
+    prep = "to" if cmd == "!give" else "from"
+    return f"{name} {verb} {abs(change)} points {prep} {display}. Balance: {total}"
 
 
 def handle_quote(raw_content, sender):
@@ -413,6 +461,9 @@ def play(cmd, args, sender):
         return (f"🥊 {name} challenges {target_display} to a 1v1! "
                 f"{target_display}: type accept or deny within 10s")
 
+    if cmd in GAMBLING_CMDS and gambling_disabled():
+        return f"{name}, gambling is closed right now"
+
     # ---- points commands ----
     with points_lock:
         pts = get_points(uid)
@@ -489,6 +540,18 @@ def reply_for(msg):
     if not words:
         return None
     cmd, now = words[0], time.time()
+
+    # admin only: gambling switch and points (no cooldown)
+    if cmd in ("!gambling", "!give", "!take"):
+        if not is_admin(sender):
+            return None
+        try:
+            if cmd == "!gambling":
+                return handle_gambling(words[1:], sender)
+            return handle_points_admin(cmd, words[1:], sender)
+        except Exception as e:
+            print(f"{cmd} failed:", repr(e), flush=True)
+            return None
 
     # !addcmd / !delcmd — admin only, takes raw content
     if cmd == "!addcmd":
