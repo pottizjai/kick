@@ -47,7 +47,7 @@ START_POINTS = 100
 # ============================================================
 # CUSTOM COMMANDS — admin-managed, persisted in Redis
 # ============================================================
-ADMIN_USER_ID = "1990810"  # ambu_lance0 — only this user can !addcmd / !delcmd
+ADMIN_USER_IDS = {"1990810", "105020398"}  # only these users can !addcmd / !delcmd
 CUSTOM_CMDS_KEY = "kick_custom_commands"
 custom_cmds_cache = {"ts": 0.0, "data": {}}
 
@@ -247,9 +247,8 @@ def delete_custom_cmd(cmd):
     redis("HDEL", CUSTOM_CMDS_KEY, cmd)
     custom_cmds_cache["ts"] = 0.0
 
-
 def is_admin(sender):
-    return str(sender.get("user_id", "")) == ADMIN_USER_ID
+    return str(sender.get("user_id", "")) in ADMIN_USER_IDS
 
 
 # ---------- custom command handlers ----------
